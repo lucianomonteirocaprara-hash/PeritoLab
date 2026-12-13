@@ -1,6 +1,13 @@
 <?php
 declare(strict_types=1);
 
+// Erros fora da tela em produção, em qualquer hospedagem (InfinityFree,
+// Apache, Docker). Só aparecem com APP_ENV=dev, para desenvolvimento local.
+if (getenv('APP_ENV') !== 'dev') {
+    ini_set('display_errors', '0');
+    ini_set('log_errors', '1');
+}
+
 define('BASE_PATH', dirname(__DIR__));
 define('APP_PATH', BASE_PATH . '/app');
 define('VIEWS_PATH', APP_PATH . '/Views');
