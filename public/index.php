@@ -6,6 +6,16 @@ define('APP_PATH', BASE_PATH . '/app');
 define('VIEWS_PATH', APP_PATH . '/Views');
 define('TMP_PATH', BASE_PATH . '/tmp');
 
+// Teto de upload da aplicação (alinhado ao upload_max_filesize do start.sh).
+define('MAX_UPLOAD_BYTES', 50 * 1024 * 1024);
+
+// Cabeçalhos de segurança. A CSP libera os CDNs que as views já usam
+// (Bootstrap/ícones via jsDelivr e Google Fonts) e o CSS/JS inline atual.
+header("Content-Security-Policy: default-src 'self'; script-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; style-src 'self' https://cdn.jsdelivr.net https://fonts.googleapis.com 'unsafe-inline'; font-src 'self' https://cdn.jsdelivr.net https://fonts.gstatic.com data:; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: DENY');
+header('Referrer-Policy: no-referrer');
+
 require_once BASE_PATH . '/core/Router.php';
 require_once BASE_PATH . '/core/Controller.php';
 
