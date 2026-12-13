@@ -16,23 +16,29 @@ class HashController extends Controller
         $error  = null;
         $result = null;
 
-        if (!isset($_FILES['file']) || $_FILES['file']['error'] !== UPLOAD_ERR_OK) {
-            $error = 'Nenhum arquivo enviado ou erro no upload.';
-        } else {
-            $file = $_FILES['file'];
-            $tmp  = $file['tmp_name'];
-            $name = htmlspecialchars($file['name'], ENT_QUOTES, 'UTF-8');
-            $size = $file['size'];
+        $file = $_FILES['file'] ?? null;
 
-            $result = [
-                'filename' => $name,
-                'size'     => $this->formatBytes($size),
-                'md5'      => hash_file('md5',    $tmp),
-                'sha1'     => hash_file('sha1',   $tmp),
-                'sha256'   => hash_file('sha256', $tmp),
-                'sha512'   => hash_file('sha512', $tmp),
-                'datetime' => date('d/m/Y H:i:s'),
-            ];
+        if (!is_array($file) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK
+            || !is_string($file['tmp_name'] ?? null) || !is_uploaded_file($file['tmp_name'])) {
+            $error = 'Nenhum arquivo enviado ou erro no upload.';
+        } elseif (!is_int($file['size'] ?? null) || $file['size'] > MAX_UPLOAD_BYTES) {
+            $error = 'Arquivo acima do limite de ' . $this->formatBytes(MAX_UPLOAD_BYTES) . '.';
+        } else {
+            $hashes = $this->hashAll($file['tmp_name']);
+
+            if ($hashes === null) {
+                $error = 'Não foi possível ler o arquivo enviado.';
+            } else {
+                $result = [
+                    'filename' => htmlspecialchars(is_string($file['name'] ?? null) ? $file['name'] : 'arquivo', ENT_QUOTES, 'UTF-8'),
+                    'size'     => $this->formatBytes($file['size']),
+                    'md5'      => $hashes['md5'],
+                    'sha1'     => $hashes['sha1'],
+                    'sha256'   => $hashes['sha256'],
+                    'sha512'   => $hashes['sha512'],
+                    'datetime' => date('d/m/Y H:i:s'),
+                ];
+            }
         }
 
         $this->render('hash', [
@@ -41,6 +47,49 @@ class HashController extends Controller
             'result'     => $result,
             'error'      => $error,
         ]);
+    }
+
+    /**
+     * Calcula os 4 hashes numa única leitura do arquivo (antes eram
+     * 4 leituras completas com hash_file).
+     *
+     * @return array{md5:string,sha1:string,sha256:string,sha512:string}|null
+     */
+    private function hashAll(string $tmp): ?array
+    {
+        $handle = @fopen($tmp, 'rb');
+        if ($handle === false) {
+            return null;
+        }
+
+        $contexts = [
+            'md5'    => hash_init('md5'),
+            'sha1'   => hash_init('sha1'),
+            'sha256' => hash_init('sha256'),
+            'sha512' => hash_init('sha512'),
+        ];
+
+        while (!feof($handle)) {
+            $chunk = fread($handle, 1024 * 1024);
+            if ($chunk === false) {
+                fclose($handle);
+                return null;
+            }
+            if ($chunk === '') {
+                break;
+            }
+            foreach ($contexts as $context) {
+                hash_update($context, $chunk);
+            }
+        }
+        fclose($handle);
+
+        $hashes = [];
+        foreach ($contexts as $algo => $context) {
+            $hashes[$algo] = hash_final($context);
+        }
+
+        return $hashes;
     }
 
     private function formatBytes(int $bytes): string
