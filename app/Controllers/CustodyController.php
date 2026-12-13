@@ -16,18 +16,26 @@ class CustodyController extends Controller
         $error = null;
         $doc   = null;
 
+        // campo => [rótulo, tamanho máximo em caracteres]
         $fields = [
-            'process_number' => 'Número do Processo',
-            'responsible'    => 'Responsável pela Coleta',
-            'date'           => 'Data',
-            'description'    => 'Descrição da Evidência',
+            'process_number' => ['Número do Processo', 100],
+            'responsible'    => ['Responsável pela Coleta', 150],
+            'date'           => ['Data', 30],
+            'description'    => ['Descrição da Evidência', 2000],
         ];
 
         $data = [];
-        foreach ($fields as $key => $label) {
-            $val = trim($_POST[$key] ?? '');
+        foreach ($fields as $key => [$label, $maxLength]) {
+            $raw = $_POST[$key] ?? '';
+            // Campo enviado como array (responsible[]=x) não pode quebrar
+            // o trim() com TypeError: trata como vazio.
+            $val = is_string($raw) ? trim($raw) : '';
             if ($val === '') {
                 $error = "O campo \"{$label}\" é obrigatório.";
+                break;
+            }
+            if (mb_strlen($val, 'UTF-8') > $maxLength) {
+                $error = "O campo \"{$label}\" excede o limite de {$maxLength} caracteres.";
                 break;
             }
             $data[$key] = htmlspecialchars($val, ENT_QUOTES, 'UTF-8');
@@ -49,7 +57,9 @@ class CustodyController extends Controller
             'activeMenu' => 'custody',
             'doc'        => $doc,
             'error'      => $error,
-            'post'       => $_POST,
+            // Só strings voltam para a view (array em $_POST quebraria o
+            // htmlspecialchars do formulário).
+            'post'       => array_filter($_POST, 'is_string'),
         ]);
     }
 }
