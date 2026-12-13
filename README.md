@@ -8,7 +8,7 @@ O PeritoLab reúne um conjunto de utilitários desenvolvidos para auxiliar perit
 
 ## 🌐 Demonstração
 
-https://peritolab-production.up.railway.app/
+https://peritolab.gt.tc/
 
 ---
 
@@ -54,7 +54,7 @@ Extração de metadados de arquivos:
 - CSS3
 - JavaScript
 - Docker
-- Railway
+- InfinityFree
 - GitHub
 
 ---
@@ -108,12 +108,11 @@ http://localhost:8080
 
 # Deploy
 
-O projeto utiliza:
+A versão publicada roda no InfinityFree:
 
-- Docker
-- Railway
+https://peritolab.gt.tc/
 
-Deploy automático via GitHub.
+O Docker continua disponível para execução local e em outros ambientes.
 
 ---
 
