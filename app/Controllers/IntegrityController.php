@@ -16,30 +16,31 @@ class IntegrityController extends Controller
         $error  = null;
         $result = null;
 
-        $file1Ok = isset($_FILES['file1']) && $_FILES['file1']['error'] === UPLOAD_ERR_OK;
-        $file2Ok = isset($_FILES['file2']) && $_FILES['file2']['error'] === UPLOAD_ERR_OK;
+        $f1 = $this->uploadedFile('file1');
+        $f2 = $this->uploadedFile('file2');
 
-        if (!$file1Ok || !$file2Ok) {
+        if ($f1 === null || $f2 === null) {
             $error = 'Envie os dois arquivos para comparação.';
+        } elseif ($f1['size'] > MAX_UPLOAD_BYTES || $f2['size'] > MAX_UPLOAD_BYTES) {
+            $error = 'Arquivo acima do limite de ' . $this->formatBytes(MAX_UPLOAD_BYTES) . '.';
         } else {
-            $f1 = $_FILES['file1'];
-            $f2 = $_FILES['file2'];
+            $hash1 = @hash_file('sha256', $f1['tmp_name']);
+            $hash2 = @hash_file('sha256', $f2['tmp_name']);
 
-            $hash1 = hash_file('sha256', $f1['tmp_name']);
-            $hash2 = hash_file('sha256', $f2['tmp_name']);
-
-            $identical = hash_equals($hash1, $hash2);
-
-            $result = [
-                'file1'     => htmlspecialchars($f1['name'], ENT_QUOTES, 'UTF-8'),
-                'file2'     => htmlspecialchars($f2['name'], ENT_QUOTES, 'UTF-8'),
-                'size1'     => $this->formatBytes($f1['size']),
-                'size2'     => $this->formatBytes($f2['size']),
-                'hash1'     => $hash1,
-                'hash2'     => $hash2,
-                'identical' => $identical,
-                'datetime'  => date('d/m/Y H:i:s'),
-            ];
+            if ($hash1 === false || $hash2 === false) {
+                $error = 'Não foi possível ler um dos arquivos enviados.';
+            } else {
+                $result = [
+                    'file1'     => htmlspecialchars($f1['name'], ENT_QUOTES, 'UTF-8'),
+                    'file2'     => htmlspecialchars($f2['name'], ENT_QUOTES, 'UTF-8'),
+                    'size1'     => $this->formatBytes($f1['size']),
+                    'size2'     => $this->formatBytes($f2['size']),
+                    'hash1'     => $hash1,
+                    'hash2'     => $hash2,
+                    'identical' => hash_equals($hash1, $hash2),
+                    'datetime'  => date('d/m/Y H:i:s'),
+                ];
+            }
         }
 
         $this->render('integrity', [
@@ -48,6 +49,26 @@ class IntegrityController extends Controller
             'result'     => $result,
             'error'      => $error,
         ]);
+    }
+
+    /** @return array{tmp_name:string,name:string,size:int}|null */
+    private function uploadedFile(string $key): ?array
+    {
+        $file = $_FILES[$key] ?? null;
+
+        if (!is_array($file)
+            || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK
+            || !is_string($file['tmp_name'] ?? null)
+            || !is_uploaded_file($file['tmp_name'])
+            || !is_int($file['size'] ?? null)) {
+            return null;
+        }
+
+        return [
+            'tmp_name' => $file['tmp_name'],
+            'name'     => is_string($file['name'] ?? null) ? $file['name'] : 'arquivo',
+            'size'     => $file['size'],
+        ];
     }
 
     private function formatBytes(int $bytes): string
