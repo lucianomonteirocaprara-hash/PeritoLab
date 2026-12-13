@@ -16,17 +16,23 @@ class MetadataController extends Controller
         $error  = null;
         $result = null;
 
-        if (!isset($_FILES['file']) || $_FILES['file']['error'] !== UPLOAD_ERR_OK) {
+        $file = $_FILES['file'] ?? null;
+
+        if (!is_array($file) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK
+            || !is_string($file['tmp_name'] ?? null) || !is_uploaded_file($file['tmp_name'])) {
             $error = 'Nenhum arquivo enviado ou erro no upload.';
+        } elseif (!is_int($file['size'] ?? null) || $file['size'] > MAX_UPLOAD_BYTES) {
+            $error = 'Arquivo acima do limite de ' . $this->formatBytes(MAX_UPLOAD_BYTES) . '.';
         } else {
-            $file = $_FILES['file'];
             $tmp  = $file['tmp_name'];
-            $name = $file['name'];
+            $name = is_string($file['name'] ?? null) ? $file['name'] : 'arquivo';
             $ext  = strtolower(pathinfo($name, PATHINFO_EXTENSION));
 
             $allowed = ['pdf', 'docx', 'jpg', 'jpeg', 'png'];
             if (!in_array($ext, $allowed, true)) {
                 $error = 'Formato não suportado. Use PDF, DOCX, JPG ou PNG.';
+            } elseif (!$this->contentMatchesExtension($tmp, $ext)) {
+                $error = 'O conteúdo do arquivo não corresponde à extensão informada.';
             } else {
                 $result = $this->extractMetadata($tmp, $ext, $name);
             }
@@ -45,7 +51,7 @@ class MetadataController extends Controller
         $meta = [
             'filename'  => htmlspecialchars($filename, ENT_QUOTES, 'UTF-8'),
             'extension' => strtoupper($ext),
-            'filesize'  => $this->formatBytes(filesize($tmp)),
+            'filesize'  => $this->formatBytes(filesize($tmp) ?: 0),
             'fields'    => [],
             'gps'       => null,
         ];
@@ -104,21 +110,32 @@ class MetadataController extends Controller
             if (!empty($exif[$key])) {
                 $val = $exif[$key];
                 if (is_array($val)) {
-                    $val = implode(', ', $val);
+                    // EXIF aninhado pode conter arrays dentro de arrays;
+                    // só escalares entram, sem "Array to string conversion".
+                    $flat = [];
+                    array_walk_recursive($val, static function ($item) use (&$flat): void {
+                        if (is_scalar($item)) {
+                            $flat[] = (string)$item;
+                        }
+                    });
+                    $val = implode(', ', $flat);
                 }
                 $meta['fields'][$label] = htmlspecialchars((string)$val, ENT_QUOTES, 'UTF-8');
             }
         }
 
         if (!empty($exif['GPSLatitude']) && !empty($exif['GPSLongitude'])) {
-            $lat = $this->gpsToDecimal($exif['GPSLatitude'], $exif['GPSLatitudeRef'] ?? 'N');
-            $lon = $this->gpsToDecimal($exif['GPSLongitude'], $exif['GPSLongitudeRef'] ?? 'E');
+            $latRef = is_string($exif['GPSLatitudeRef'] ?? null) ? $exif['GPSLatitudeRef'] : 'N';
+            $lonRef = is_string($exif['GPSLongitudeRef'] ?? null) ? $exif['GPSLongitudeRef'] : 'E';
+            $lat = $this->gpsToDecimal(is_array($exif['GPSLatitude']) ? $exif['GPSLatitude'] : [], $latRef);
+            $lon = $this->gpsToDecimal(is_array($exif['GPSLongitude']) ? $exif['GPSLongitude'] : [], $lonRef);
             $meta['gps'] = ['lat' => $lat, 'lon' => $lon];
             $meta['fields']['GPS Latitude']  = $lat;
             $meta['fields']['GPS Longitude'] = $lon;
-            if (!empty($exif['GPSAltitude'])) {
-                $parts = explode('/', $exif['GPSAltitude']);
-                $alt   = count($parts) === 2 ? round((float)$parts[0] / (float)$parts[1], 2) : $exif['GPSAltitude'];
+            if (!empty($exif['GPSAltitude']) && is_scalar($exif['GPSAltitude'])) {
+                // fracToFloat já trata denominador zero (EXIF malformado
+                // não pode gerar DivisionByZeroError).
+                $alt = round($this->fracToFloat((string)$exif['GPSAltitude']), 2);
                 $meta['fields']['GPS Altitude'] = $alt . ' m';
             }
         }
@@ -132,36 +149,57 @@ class MetadataController extends Controller
             $meta['fields']['Tipo MIME'] = $info['mime'];
         }
 
-        $raw = file_get_contents($tmp);
-        if ($raw === false) return;
+        // Leitura em fluxo: só os chunks de texto são lidos; os demais
+        // são pulados com fseek. Chunk de texto acima de 1 MB é ignorado
+        // (metadado legítimo tem poucos KB).
+        $handle = @fopen($tmp, 'rb');
+        if ($handle === false) return;
 
-        $pos = 8;
-        $len = strlen($raw);
+        $signature = fread($handle, 8);
+        if ($signature !== "\x89PNG\r\n\x1a\n") {
+            fclose($handle);
+            return;
+        }
 
-        while ($pos < $len - 8) {
-            $chunkLen  = unpack('N', substr($raw, $pos, 4))[1];
-            $chunkType = substr($raw, $pos + 4, 4);
-            $chunkData = substr($raw, $pos + 8, $chunkLen);
+        while (!feof($handle)) {
+            $header = fread($handle, 8);
+            if ($header === false || strlen($header) < 8) break;
 
-            if ($chunkType === 'tEXt') {
-                $parts = explode("\0", $chunkData, 2);
-                if (count($parts) === 2) {
-                    $key = htmlspecialchars($parts[0], ENT_QUOTES, 'UTF-8');
-                    $val = htmlspecialchars($parts[1], ENT_QUOTES, 'UTF-8');
-                    $meta['fields'][$key] = $val;
+            $chunkLen  = unpack('N', substr($header, 0, 4))[1];
+            $chunkType = substr($header, 4, 4);
+
+            $isText = in_array($chunkType, ['tEXt', 'iTXt'], true);
+            if ($isText && $chunkLen <= 1048576) {
+                $chunkData = $chunkLen > 0 ? fread($handle, $chunkLen) : '';
+                if ($chunkData === false) break;
+
+                if ($chunkType === 'tEXt') {
+                    $parts = explode("\0", $chunkData, 2);
+                    if (count($parts) === 2) {
+                        $key = htmlspecialchars($parts[0], ENT_QUOTES, 'UTF-8');
+                        $val = htmlspecialchars($parts[1], ENT_QUOTES, 'UTF-8');
+                        $meta['fields'][$key] = $val;
+                    }
+                } else {
+                    $null1 = strpos($chunkData, "\0");
+                    if ($null1 !== false && strlen($chunkData) > $null1 + 3) {
+                        $key = substr($chunkData, 0, $null1);
+                        $val = substr($chunkData, $null1 + 3);
+                        $meta['fields'][htmlspecialchars($key, ENT_QUOTES, 'UTF-8')] =
+                            htmlspecialchars(trim($val), ENT_QUOTES, 'UTF-8');
+                    }
                 }
-            } elseif ($chunkType === 'iTXt') {
-                $null1 = strpos($chunkData, "\0");
-                if ($null1 !== false) {
-                    $key = substr($chunkData, 0, $null1);
-                    $val = substr($chunkData, $null1 + 3);
-                    $meta['fields'][htmlspecialchars($key, ENT_QUOTES, 'UTF-8')] =
-                        htmlspecialchars(trim($val), ENT_QUOTES, 'UTF-8');
-                }
+            } else {
+                // Pula o chunk sem ler (fseek pode falhar em arquivo
+                // truncado: nesse caso encerra a leitura).
+                if (fseek($handle, $chunkLen, SEEK_CUR) !== 0) break;
             }
 
-            $pos += 12 + $chunkLen;
+            // CRC de 4 bytes após cada chunk.
+            if (fseek($handle, 4, SEEK_CUR) !== 0) break;
+            if ($chunkType === 'IEND') break;
         }
+        fclose($handle);
 
         if (count($meta['fields']) <= 2) {
             $meta['fields']['Metadados Adicionais'] = 'Nenhum chunk de texto encontrado';
@@ -222,13 +260,13 @@ class MetadataController extends Controller
             return;
         }
 
-        $coreXml = $zip->getFromName('docProps/core.xml');
-        $appXml  = $zip->getFromName('docProps/app.xml');
+        $coreXml = $this->zipEntryLimited($zip, 'docProps/core.xml', $meta);
+        $appXml  = $this->zipEntryLimited($zip, 'docProps/app.xml', $meta);
         $zip->close();
 
         if ($coreXml) {
-            $xml = @simplexml_load_string($coreXml);
-            if ($xml) {
+            $xml = $this->parseXml($coreXml);
+            if ($xml !== null) {
                 $ns   = $xml->getNamespaces(true);
                 $dc   = $xml->children($ns['dc'] ?? 'http://purl.org/dc/elements/1.1/');
                 $cp   = $xml->children($ns['cp'] ?? 'http://schemas.openxmlformats.org/package/2006/metadata/core-properties');
@@ -255,8 +293,8 @@ class MetadataController extends Controller
         }
 
         if ($appXml) {
-            $xml = @simplexml_load_string($appXml);
-            if ($xml) {
+            $xml = $this->parseXml($appXml);
+            if ($xml !== null) {
                 $appMap = [
                     'Application'   => 'Aplicativo',
                     'AppVersion'    => 'Versão do Aplicativo',
@@ -294,8 +332,12 @@ class MetadataController extends Controller
         return round($decimal, 6);
     }
 
-    private function fracToFloat(string $frac): float
+    private function fracToFloat(mixed $frac): float
     {
+        if (!is_scalar($frac)) {
+            return 0.0;
+        }
+        $frac  = (string)$frac;
         $parts = explode('/', $frac);
         if (count($parts) === 2 && (float)$parts[1] !== 0.0) {
             return (float)$parts[0] / (float)$parts[1];
@@ -310,6 +352,64 @@ class MetadataController extends Controller
         }
         $str = preg_replace('/D:(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2}).*/', '$1-$2-$3 $4:$5:$6', $str);
         return $str ?? '';
+    }
+
+    /**
+     * Lê uma entrada do ZIP somente se o tamanho descomprimido declarado
+     * estiver dentro do teto. Sem isso, um DOCX pequeno com core.xml de
+     * centenas de MB (zip bomb) estoura a memória ao descomprimir.
+     */
+    private function zipEntryLimited(ZipArchive $zip, string $name, array &$meta): ?string
+    {
+        $stat = $zip->statName($name);
+        if ($stat === false) {
+            return null;
+        }
+
+        if (($stat['size'] ?? 0) > 1048576) {
+            $meta['fields']['Aviso'] = 'Metadado ignorado: ' . $name . ' excede o limite de 1 MB descomprimido.';
+            return null;
+        }
+
+        $content = $zip->getFromName($name);
+        return $content === false ? null : $content;
+    }
+
+    /**
+     * XML de metadado sem DOCTYPE e sem acesso à rede/entidades externas
+     * (defesa em profundidade contra XXE e entity expansion).
+     */
+    private function parseXml(string $xml): ?SimpleXMLElement
+    {
+        if (stripos($xml, '<!DOCTYPE') !== false) {
+            return null;
+        }
+
+        $parsed = @simplexml_load_string($xml, SimpleXMLElement::class, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
+        return $parsed === false ? null : $parsed;
+    }
+
+    /** Confere os magic bytes do arquivo contra a extensão informada. */
+    private function contentMatchesExtension(string $tmp, string $ext): bool
+    {
+        $handle = @fopen($tmp, 'rb');
+        if ($handle === false) {
+            return false;
+        }
+        $head = fread($handle, 8);
+        fclose($handle);
+
+        if ($head === false) {
+            return false;
+        }
+
+        return match ($ext) {
+            'pdf'         => str_starts_with($head, '%PDF'),
+            'docx'        => str_starts_with($head, "PK\x03\x04"),
+            'jpg', 'jpeg' => str_starts_with($head, "\xFF\xD8"),
+            'png'         => $head === "\x89PNG\r\n\x1a\n",
+            default       => false,
+        };
     }
 
     private function formatBytes(int $bytes): string
